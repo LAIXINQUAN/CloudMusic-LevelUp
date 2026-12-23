@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-网易云音乐自动签到脚本（真实 WeAPI 实现）
+网易云音乐自动签到脚本（真实 WeAPI / EAPI 实现）
 
 做的事：
   1. 校验 Cookie 登录态（/weapi/w/nuser/account/get）
@@ -8,6 +8,7 @@
   3. 黑胶乐签打卡（/weapi/vip-center-bff/task/sign）
   4. 音乐合伙人：如果是音乐合伙人，自动完成当天的测评任务
   5. 领取已完成的云贝任务（/weapi/usertool/task/todo/query -> point/receive）
+  6. 播放上报：对每日推荐歌曲上报 startplay + play（实验性，能否涨听歌量以网易服务器为准）
 
 需要的环境变量：
   NETEASE_USER_ID  网易云用户 ID（仅用于核对登录账号）
@@ -15,6 +16,7 @@
 """
 import base64
 import binascii
+import hashlib
 import json
 import logging
 import os
@@ -32,6 +34,10 @@ logger = logging.getLogger("ncm-signin")
 
 BASE_URL = "https://music.163.com"
 PARTNER_HOST = "https://interface.music.163.com"
+CLIENTLOG_HOST = "https://clientlogusf.music.163.com"
+
+# 每次播放上报几首歌（别太大，降低风控风险）
+SCROBBLE_COUNT = 3
 
 # weapi 加密常量（与网页版前端一致）
 _MODULUS = (
@@ -44,6 +50,7 @@ _MODULUS = (
 _PUBKEY = "010001"
 _NONCE = b"0CoJUm6Qyw8W8jud"
 _IV = b"0102030405060708"
+_EAPI_KEY = b"e82ckenh8dichen8"
 
 _HEADERS = {
     "Accept": "*/*",
@@ -84,9 +91,20 @@ def weapi_encrypt(payload: dict) -> dict:
     return {"params": params.decode("ascii"), "encSecKey": _rsa_encrypt(secret)}
 
 
+def eapi_encrypt(path: str, payload: dict) -> dict:
+    """把业务参数加密成 eapi 需要的 params（AES-ECB，十六进制大写）。"""
+    text = json.dumps(payload, ensure_ascii=False)
+    digest = hashlib.md5(f"nobody{text}use{path}md5forencrypt".encode("utf-8")).hexdigest()
+    data = f"{path}-36cd479b6b5-{text}-36cd479b6b5-{digest}".encode("utf-8")
+    pad = 16 - len(data) % 16
+    encrypted = AES.new(_EAPI_KEY, AES.MODE_ECB).encrypt(data + bytes([pad]) * pad)
+    return {"params": encrypted.hex().upper()}
+
+
 class NetEaseClient:
     def __init__(self, cookie: str, timeout: int = 15):
         self.timeout = timeout
+        self.cookie = cookie
         self.session = requests.Session()
         self.session.headers.update(_HEADERS)
 
@@ -112,6 +130,21 @@ class NetEaseClient:
         headers = {}
         if referer:
             headers["Referer"] = referer
+        resp = self.session.post(host + path, data=data, headers=headers, timeout=self.timeout)
+        resp.raise_for_status()
+        return resp.json()
+
+    def eapi(self, path: str, payload: dict, host: str = CLIENTLOG_HOST) -> dict:
+        """eapi 请求：客户端日志上报接口需要 os=osx 的 Cookie 与 eapi 加密。"""
+        data = eapi_encrypt(path, payload)
+        cookie = self.cookie
+        if "os=" in cookie:
+            cookie = "; ".join(
+                "os=osx" if part.strip().startswith("os=") else part for part in cookie.split(";")
+            )
+        else:
+            cookie = cookie + "; os=osx"
+        headers = {"Cookie": cookie, "Referer": "https://music.163.com/"}
         resp = self.session.post(host + path, data=data, headers=headers, timeout=self.timeout)
         resp.raise_for_status()
         return resp.json()
@@ -170,6 +203,48 @@ class NetEaseClient:
             "extraScore": "",
         }
         return self._partner("/weapi/music/partner/work/evaluate", payload)
+
+    # ---------- 播放上报 ----------
+
+    def daily_recommend_songs(self) -> list:
+        result = self.weapi("/weapi/v1/discovery/recommend/songs", {})
+        return (result.get("data") or {}).get("dailySongs") or []
+
+    def scrobble_song(self, song_id: int, duration_ms: int) -> dict:
+        """上报一首歌的 startplay + play，返回两次请求的 code。"""
+        start_logs = [
+            {
+                "action": "startplay",
+                "json": {
+                    "id": song_id,
+                    "type": "song",
+                    "mainsite": "1",
+                    "mainsiteWeb": "1",
+                    "content": f"id={song_id}",
+                },
+            }
+        ]
+        play_logs = [
+            {
+                "action": "play",
+                "json": {
+                    "download": 0,
+                    "end": "playend",
+                    "id": song_id,
+                    "sourceId": song_id,
+                    "time": duration_ms,
+                    "type": "song",
+                    "wifi": 0,
+                    "source": "list",
+                    "mainsite": "1",
+                    "mainsiteWeb": "1",
+                    "content": f"id={song_id}",
+                },
+            }
+        ]
+        r1 = self.eapi("/api/feedback/weblog", {"logs": json.dumps(start_logs)})
+        r2 = self.eapi("/api/feedback/weblog", {"logs": json.dumps(play_logs)})
+        return {"startplay": r1.get("code"), "play": r2.get("code")}
 
 
 def main() -> int:
@@ -291,6 +366,30 @@ def main() -> int:
                 logger.warning("云贝任务「%s」领取异常：%s", task.get("taskName"), exc)
     except Exception as exc:  # noqa: BLE001
         logger.warning("查询云贝任务失败：%s", exc)
+
+    # 6. 播放上报（实验性：接口返回成功，但是否涨听歌量取决于网易服务器）
+    try:
+        songs = client.daily_recommend_songs()[:SCROBBLE_COUNT]
+        if not songs:
+            logger.info("播放上报：今日推荐歌曲为空，跳过")
+        else:
+            sent = 0
+            for song in songs:
+                sid = song.get("id")
+                duration = song.get("duration") or song.get("dt") or 180000
+                if not sid:
+                    continue
+                try:
+                    codes = client.scrobble_song(sid, duration)
+                    if codes.get("startplay") == 200 and codes.get("play") == 200:
+                        sent += 1
+                    else:
+                        logger.warning("播放上报「%s」返回异常：%s", song.get("name"), codes)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("播放上报「%s」异常：%s", song.get("name"), exc)
+            logger.info("播放上报：已提交 %d/%d 首（能否涨听歌量以网易服务器为准）", sent, len(songs))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("播放上报流程异常：%s", exc)
 
     return 0 if ok else 1
 
