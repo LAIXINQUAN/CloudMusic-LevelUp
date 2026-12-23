@@ -1,29 +1,39 @@
 # CloudMusic-LevelUp
 
-网易云音乐自动签到项目 - 2026年可用版本
+网易云音乐自动签到（真实 WeAPI 实现）
 
-## 功能特性
+## 功能
 
-- ✅ 每日自动签到
-- ✅ 音乐合伙人测评
-- ✅ 云贝签到
-- ✅ VIP每日签到
-- ✅ 歌曲播放计数增加
-- ✅ GitHub Actions自动化执行
+- ✅ 每日签到（`/weapi/point/dailyTask`，type=1 网页/PC 端，通常 +2 积分）
+- ✅ 自动领取已完成任务的云贝（如「特殊福利」等 completed=true 的待办任务）
+- ✅ GitHub Actions 自动化执行
+
+> 说明：手机端 type=0 签到接口目前已返回“功能暂不支持”，所以使用网页端类型。
+> 「探索小众歌曲」等需要真实在 App 里操作的云贝任务不会自动完成，只会自动领取已完成的任务。
 
 ## 使用说明
 
-1. Fork此仓库到您的GitHub账户
-2. 在Settings > Secrets中配置：
-   - `NETEASE_USER_ID`: 您的网易云音乐用户ID
-   - `NETEASE_COOKIE`: 您的网易云音乐Cookie（包含MUSIC_U和__csrf）
-3. 启用GitHub Actions工作流
+1. Fork 此仓库到您的 GitHub 账户
+2. 在 Settings > Secrets and variables > Actions 中配置：
+   - `NETEASE_USER_ID`: 您的网易云音乐用户 ID（个人主页地址里 `id=` 后那串数字）
+   - `NETEASE_COOKIE`: 含 `MUSIC_U` 和 `__csrf` 的 Cookie，格式：`MUSIC_U=xxx; __csrf=xxx`
+3. 在 Actions 页面启用工作流（Fork 的仓库默认关闭）
 
 ## 自动执行
 
-工作流配置为每天UTC时间08:00自动执行（北京时间16:00）
+工作流每天 UTC 08:00（北京时间 16:00）执行，也支持在 Actions 里手动 Run workflow。
+
+## 本地运行
+
+```bash
+pip install -r requirements.txt
+# Windows PowerShell: $env:NETEASE_USER_ID="..."; $env:NETEASE_COOKIE="..."
+# Linux/macOS: NETEASE_USER_ID="..." NETEASE_COOKIE="..." python signin.py
+python signin.py
+```
+
+Cookie 过期后脚本会输出「Cookie 无效或已过期」，重新登录网页版更新 `NETEASE_COOKIE` 即可。
 
 ## 声明
 
-本项目仅供学习交流使用，请勿用于商业用途。
-使用本项目产生的任何后果由使用者自行承担。
+本项目仅供学习交流使用，请勿用于商业用途。非官方接口存在随时变动与账号风控的风险，使用本项目产生的任何后果由使用者自行承担。
