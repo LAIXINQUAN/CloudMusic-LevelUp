@@ -5,7 +5,9 @@
 做的事：
   1. 校验 Cookie 登录态（/weapi/w/nuser/account/get）
   2. 每日签到（/weapi/point/dailyTask，type=1 网页/PC 端）
-  3. 领取已完成的云贝任务（/weapi/usertool/task/todo/query -> point/receive）
+  3. 黑胶乐签打卡（/weapi/vip-center-bff/task/sign）
+  4. 音乐合伙人：如果是音乐合伙人，自动完成当天的测评任务
+  5. 领取已完成的云贝任务（/weapi/usertool/task/todo/query -> point/receive）
 
 需要的环境变量：
   NETEASE_USER_ID  网易云用户 ID（仅用于核对登录账号）
@@ -29,6 +31,7 @@ logging.basicConfig(
 logger = logging.getLogger("ncm-signin")
 
 BASE_URL = "https://music.163.com"
+PARTNER_HOST = "https://interface.music.163.com"
 
 # weapi 加密常量（与网页版前端一致）
 _MODULUS = (
@@ -53,6 +56,10 @@ _HEADERS = {
         "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     ),
 }
+
+# 音乐合伙人测评默认打分与标签（来源：开源项目抓包整理）
+_PARTNER_SCORE = 4
+_PARTNER_TAGS = "4-A-1,4-B-1,4-C-1,4-D-1"
 
 
 def _aes_encrypt(text: bytes, key: bytes) -> bytes:
@@ -98,11 +105,14 @@ class NetEaseClient:
         if not self.csrf:
             logger.warning("Cookie 里没找到 __csrf，部分接口可能失败")
 
-    def weapi(self, path: str, payload: dict = None) -> dict:
+    def weapi(self, path: str, payload: dict = None, host: str = BASE_URL, referer: str = None) -> dict:
         body = dict(payload or {})
         body["csrf_token"] = self.csrf
         data = weapi_encrypt(body)
-        resp = self.session.post(BASE_URL + path, data=data, timeout=self.timeout)
+        headers = {}
+        if referer:
+            headers["Referer"] = referer
+        resp = self.session.post(host + path, data=data, headers=headers, timeout=self.timeout)
         resp.raise_for_status()
         return resp.json()
 
@@ -116,6 +126,10 @@ class NetEaseClient:
         """/weapi/point/dailyTask，type 1=PC/网页端；type 0（移动端）现已返回“功能暂不支持”。"""
         return self.weapi("/weapi/point/dailyTask", {"type": sign_type})
 
+    def vip_sign(self) -> dict:
+        """黑胶乐签每日打卡。返回 code=200 且 data=true 视为成功。"""
+        return self.weapi("/weapi/vip-center-bff/task/sign", {})
+
     def yunbei_todo(self) -> list:
         """/weapi/usertool/task/todo/query 返回待办云贝任务列表。"""
         result = self.weapi("/weapi/usertool/task/todo/query")
@@ -127,6 +141,35 @@ class NetEaseClient:
             "/weapi/usertool/task/point/receive",
             {"userTaskId": user_task_id, "depositCode": deposit_code},
         )
+
+    # ---------- 音乐合伙人（mp.music.163.com） ----------
+
+    def _partner(self, path: str, payload: dict = None) -> dict:
+        return self.weapi(
+            path, payload, host=PARTNER_HOST, referer="https://mp.music.163.com/"
+        )
+
+    def partner_user_info(self) -> dict:
+        """code=200 是音乐合伙人；code=703 表示非音乐合伙人。"""
+        return self._partner("/weapi/music/partner/user/info/get")
+
+    def partner_daily_task(self) -> dict:
+        return self._partner("/weapi/music/partner/daily/task/get")
+
+    def partner_evaluate(self, task_id, work_id, score: int, tags: str) -> dict:
+        payload = {
+            "taskId": str(task_id),
+            "workId": str(work_id),
+            "score": str(score),
+            "tags": tags,
+            "customTags": "[]",
+            "comment": "",
+            "syncYunCircle": False,
+            "syncComment": True,
+            "source": "mp-music-partner",
+            "extraScore": "",
+        }
+        return self._partner("/weapi/music/partner/work/evaluate", payload)
 
 
 def main() -> int:
@@ -184,7 +227,47 @@ def main() -> int:
         logger.error("每日签到请求失败：%s", exc)
         ok = False
 
-    # 3. 领取已完成的云贝任务
+    # 3. 黑胶乐签打卡
+    try:
+        result = client.vip_sign()
+        if result.get("code") == 200 and result.get("data"):
+            logger.info("黑胶乐签打卡成功")
+        else:
+            logger.warning("黑胶乐签打卡未成功：%s", result)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("黑胶乐签打卡请求失败：%s", exc)
+
+    # 4. 音乐合伙人每日测评（仅音乐合伙人账号有任务）
+    try:
+        pinfo = client.partner_user_info()
+        if pinfo.get("code") == 200:
+            task = client.partner_daily_task().get("data") or {}
+            task_id = task.get("id")
+            works = task.get("works") or []
+            if not works:
+                logger.info("音乐合伙人：今日暂无待测评歌曲")
+            else:
+                done = 0
+                for item in works:
+                    if item.get("completed"):
+                        continue
+                    work = item.get("work") or {}
+                    res = client.partner_evaluate(
+                        task_id, work.get("id"), _PARTNER_SCORE, _PARTNER_TAGS
+                    )
+                    if res.get("code") == 200 and (res.get("data") or {}).get("evaluateRes"):
+                        done += 1
+                    else:
+                        logger.warning("音乐合伙人测评「%s」失败：%s", work.get("name"), res)
+                logger.info("音乐合伙人：今日测评 %d/%d 首完成", done, len(works))
+        elif pinfo.get("code") == 703:
+            logger.info("音乐合伙人：当前账号不是音乐合伙人，跳过")
+        else:
+            logger.warning("音乐合伙人状态查询失败：%s", pinfo)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("音乐合伙人流程异常：%s", exc)
+
+    # 5. 领取已完成的云贝任务
     try:
         todo = client.yunbei_todo()
         claimable = [
