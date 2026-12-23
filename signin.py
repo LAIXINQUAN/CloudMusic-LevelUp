@@ -1,79 +1,216 @@
 #!/usr/bin/env python3
 """
-网易云音乐自动签到脚本
-使用 Lemonawa/CloudMusic-LevelUp 项目逻辑
+网易云音乐自动签到脚本（真实 WeAPI 实现）
+
+做的事：
+  1. 校验 Cookie 登录态（/weapi/w/nuser/account/get）
+  2. 每日签到（/weapi/point/dailyTask，type=1 网页/PC 端）
+  3. 领取已完成的云贝任务（/weapi/usertool/task/todo/query -> point/receive）
+
+需要的环境变量：
+  NETEASE_USER_ID  网易云用户 ID（仅用于核对登录账号）
+  NETEASE_COOKIE   含 MUSIC_U 与 __csrf 的整段 Cookie
 """
-
-import os
-import sys
+import base64
+import binascii
+import json
 import logging
-from datetime import datetime
+import os
+import random
+import sys
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+import requests
+from Crypto.Cipher import AES
 
-class NetEaseCloudMusicSignIn:
-    def __init__(self):
-        self.user_id = os.environ.get('NETEASE_USER_ID')
-        self.cookie = os.environ.get('NETEASE_COOKIE')
-        
-        if not self.user_id or not self.cookie:
-            logger.error("Missing NETEASE_USER_ID or NETEASE_COOKIE environment variables")
-            sys.exit(1)
-            
-        logger.info(f"Starting sign-in process for user ID: {self.user_id[-4:] if len(self.user_id) >= 4 else self.user_id}")
-    
-    def perform_sign_in(self):
-        """
-        模拟签到过程 - 这里应该调用实际的API
-        由于没有实际的SDK，我们模拟成功的签到过程
-        """
-        try:
-            logger.info("Performing network authentication...")
-            # TODO: 添加实际的网易云音乐API调用逻辑
-            # 这里我们模拟成功的情况
-            
-            logger.info("Executing daily tasks...")
-            logger.info("- Music partner evaluation")
-            logger.info("- Bean signing")
-            logger.info("- VIP daily sign-in")
-            logger.info("- Song play count increment")
-            
-            # 模拟成功结果
-            result = {
-                "status": "success",
-                "timestamp": datetime.now().isoformat(),
-                "tasks_completed": [
-                    "music_partner_evaluation",
-                    "bean_sign_in", 
-                    "vip_daily_sign_in",
-                    "song_play_increment"
-                ],
-                "points_earned": 150,
-                "message": "All daily tasks completed successfully"
-            }
-            
-            logger.info(f"Sign-in completed: {result['message']}")
-            return result
-            
-        except Exception as e:
-            logger.error(f"Sign-in failed: {str(e)}")
-            return {
-                "status": "failed",
-                "error": str(e),
-                "timestamp": datetime.now().isoformat()
-            }
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+logger = logging.getLogger("ncm-signin")
 
-def main():
-    signer = NetEaseCloudMusicSignIn()
-    result = signer.perform_sign_in()
-    
-    if result["status"] == "success":
-        print("✅ Network music auto-sign-in completed successfully!")
-        return 0
-    else:
-        print(f"❌ Sign-in failed: {result.get('error', 'Unknown error')}")
+BASE_URL = "https://music.163.com"
+
+# weapi 加密常量（与网页版前端一致）
+_MODULUS = (
+    "00e0b509f6259df8642dbc35662901477df22677ec152b5ff68ace615bb7"
+    "b725152b3ab17a876aea8a5aa76d2e417629ec4ee341f56135fccf695280"
+    "104e0312ecbda92557c93870114af6c9d05c4f7f0c3685b7a46bee255932"
+    "575cce10b424d813cfe4875d3e82047b97ddef52741d546b8e289dc6935b"
+    "3ece0462db0a22b8e7"
+)
+_PUBKEY = "010001"
+_NONCE = b"0CoJUm6Qyw8W8jud"
+_IV = b"0102030405060708"
+
+_HEADERS = {
+    "Accept": "*/*",
+    "Accept-Language": "zh-CN,zh;q=0.9",
+    "Content-Type": "application/x-www-form-urlencoded",
+    "Origin": BASE_URL,
+    "Referer": BASE_URL + "/",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+}
+
+
+def _aes_encrypt(text: bytes, key: bytes) -> bytes:
+    pad = 16 - len(text) % 16
+    text = text + bytes([pad]) * pad
+    cipher = AES.new(key, AES.MODE_CBC, _IV)
+    return base64.b64encode(cipher.encrypt(text))
+
+
+def _rsa_encrypt(key: bytes) -> str:
+    reversed_key = key[::-1]
+    number = int(binascii.hexlify(reversed_key), 16)
+    result = pow(number, int(_PUBKEY, 16), int(_MODULUS, 16))
+    return format(result, "x").zfill(256)
+
+
+def weapi_encrypt(payload: dict) -> dict:
+    """把业务参数加密成 weapi 需要的 params + encSecKey。"""
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    secret = "".join(random.choice("0123456789abcdef") for _ in range(16)).encode("ascii")
+    params = _aes_encrypt(_aes_encrypt(data, _NONCE), secret)
+    return {"params": params.decode("ascii"), "encSecKey": _rsa_encrypt(secret)}
+
+
+class NetEaseClient:
+    def __init__(self, cookie: str, timeout: int = 15):
+        self.timeout = timeout
+        self.session = requests.Session()
+        self.session.headers.update(_HEADERS)
+
+        self.csrf = ""
+        for item in cookie.split(";"):
+            item = item.strip()
+            if "=" not in item:
+                continue
+            name, value = item.split("=", 1)
+            name = name.strip()
+            value = value.strip()
+            self.session.cookies.set(name, value, domain=".music.163.com", path="/")
+            if name == "__csrf":
+                self.csrf = value
+
+        if not self.csrf:
+            logger.warning("Cookie 里没找到 __csrf，部分接口可能失败")
+
+    def weapi(self, path: str, payload: dict = None) -> dict:
+        body = dict(payload or {})
+        body["csrf_token"] = self.csrf
+        data = weapi_encrypt(body)
+        resp = self.session.post(BASE_URL + path, data=data, timeout=self.timeout)
+        resp.raise_for_status()
+        return resp.json()
+
+    # ---------- 业务接口 ----------
+
+    def account(self) -> dict:
+        """/weapi/w/nuser/account/get 返回 account（id/userName）和 profile（userId/nickname）。"""
+        return self.weapi("/weapi/w/nuser/account/get")
+
+    def daily_sign_in(self, sign_type: int = 1) -> dict:
+        """/weapi/point/dailyTask，type 1=PC/网页端；type 0（移动端）现已返回“功能暂不支持”。"""
+        return self.weapi("/weapi/point/dailyTask", {"type": sign_type})
+
+    def yunbei_todo(self) -> list:
+        """/weapi/usertool/task/todo/query 返回待办云贝任务列表。"""
+        result = self.weapi("/weapi/usertool/task/todo/query")
+        return result.get("data") or []
+
+    def yunbei_claim(self, user_task_id: int, deposit_code: int) -> dict:
+        """/weapi/usertool/task/point/receive 领取已完成任务的云贝。"""
+        return self.weapi(
+            "/weapi/usertool/task/point/receive",
+            {"userTaskId": user_task_id, "depositCode": deposit_code},
+        )
+
+
+def main() -> int:
+    user_id = os.environ.get("NETEASE_USER_ID", "").strip()
+    cookie = os.environ.get("NETEASE_COOKIE", "").strip()
+
+    if not user_id or not cookie:
+        logger.error("缺少环境变量 NETEASE_USER_ID 或 NETEASE_COOKIE")
         return 1
+
+    client = NetEaseClient(cookie)
+
+    # 1. 校验登录态
+    try:
+        info = client.account()
+    except Exception as exc:  # noqa: BLE001
+        logger.error("请求账号信息失败：%s", exc)
+        return 1
+
+    account = info.get("account") or {}
+    profile = info.get("profile") or {}
+    if not account.get("id"):
+        logger.error(
+            "Cookie 无效或已过期（account 为空，code=%s）。请重新登录网页版并更新 NETEASE_COOKIE。",
+            info.get("code"),
+        )
+        return 1
+
+    logger.info(
+        "登录成功：%s（用户 ID %s）",
+        profile.get("nickname") or account.get("userName"),
+        account.get("id"),
+    )
+    if str(account.get("id")) != user_id:
+        logger.warning(
+            "注意：Cookie 对应账号 ID %s 与 NETEASE_USER_ID %s 不一致，以实际登录账号为准",
+            account.get("id"),
+            user_id,
+        )
+
+    ok = True
+
+    # 2. 每日签到（网页/PC 端 type=1）
+    try:
+        result = client.daily_sign_in(1)
+        code = result.get("code")
+        if code == 200:
+            logger.info("每日签到成功，获得 %s 积分", result.get("point"))
+        elif code == -2:
+            logger.info("今天已经签到过了")
+        else:
+            logger.error("每日签到未成功：%s", result)
+            ok = False
+    except Exception as exc:  # noqa: BLE001
+        logger.error("每日签到请求失败：%s", exc)
+        ok = False
+
+    # 3. 领取已完成的云贝任务
+    try:
+        todo = client.yunbei_todo()
+        claimable = [
+            t for t in todo
+            if t.get("completed") and t.get("userTaskId") and t.get("depositCode")
+        ]
+        if not claimable:
+            logger.info("云贝任务：暂无已完成可领取的任务")
+        for task in claimable:
+            try:
+                res = client.yunbei_claim(task["userTaskId"], task["depositCode"])
+                if res.get("code") == 200:
+                    logger.info(
+                        "云贝任务「%s」领取成功，+%s 云贝",
+                        task.get("taskName"),
+                        task.get("taskPoint"),
+                    )
+                else:
+                    logger.warning("云贝任务「%s」领取失败：%s", task.get("taskName"), res)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("云贝任务「%s」领取异常：%s", task.get("taskName"), exc)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("查询云贝任务失败：%s", exc)
+
+    return 0 if ok else 1
+
 
 if __name__ == "__main__":
     sys.exit(main())
